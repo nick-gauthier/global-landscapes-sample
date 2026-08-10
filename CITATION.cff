@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this dataset, please cite it using these metadata."
+title: "Global Landscapes Sample"
+type: dataset
+version: "1.0"
+authors:
+  - family-names: "Gauthier"
+    given-names: "Nicolas"
+    orcid: "https://orcid.org/0000-0002-2225-5827"
+    affiliation: "Florida Museum of Natural History, University of Florida"

@@ -1,0 +1,23 @@
+.DS_Store
+.Rhistory
+.Rproj.user/
+
+# Local and archived data
+data/
+release/
+*.zip
+*.parquet
+*.fgb
+*.gpkg
+*.shp
+*.shx
+*.dbf
+*.prj
+*.cpg
+
+# Quarto intermediates
+*_files/
+*.knit.md
+
+# Rendered example retained locally and distributed separately
+analysis/reference_analysis.html

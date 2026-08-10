@@ -1,0 +1,940 @@
+---
+title: "Habitat in landscapes where people live and work"
+subtitle: "Global breakdown by region, biome, anthrome class, and country"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    fig-cap-location: bottom
+    embed-resources: true
+execute:
+  echo: false
+  message: false
+  warning: false
+---
+
+> **Example artifact.** This notebook illustrates one analysis built on the
+> Global Landscapes Sample. Its classification and auxiliary inputs are not
+> downloaded automatically and are not part of the core geometry product.
+
+## Overview
+
+This report breaks down the world's habitat by whether it sits in **managed landscapes** — areas where people live and work — or **native landscapes** with no detected human footprint. It does this globally and across regions, biomes, anthrome classes, and the world's twenty largest countries.
+
+Three headline metrics drive everything below:
+
+-   **Land composition.** What share of each region (or biome, country, anthrome class) is in managed versus native landscapes?
+-   **Habitat share.** Of all the habitat in that group, how much sits inside managed landscapes versus elsewhere?
+-   **Thriving land.** What share of land is *thriving* — managed AND with adequate habitat (at least 20% of the cell)?
+
+The maps near the start show where each input layer sits geographically. The sensitivity panels at the end test how robust these numbers are to different choices of what counts as "inhabited" and how much habitat counts as "adequate".
+
+```{r setup}
+#| include: false
+library(tidyverse)
+library(sf)
+library(arrow)
+library(rnaturalearth)
+library(knitr)
+```
+
+```{r load-ref}
+#| include: false
+ref <- read_parquet('../data/derived/reference_table.parquet')
+```
+
+```{r load-sample}
+#| include: false
+# ──────────────────────────────────────────────────────────────────────────────
+# SWAP POINT: to compare a new classification, replace the source below with
+# any table keyed by seqnum16 containing:
+#   seqnum12, seqnum16, n_total, n_water, n_snow, n_anthro
+# (n_land, n_habitat, frac_habitat, thriving are derived here).
+# Everything downstream re-runs unchanged.
+# ──────────────────────────────────────────────────────────────────────────────
+sample <- list.files('../level12_extractions', full.names = TRUE) |>
+  map_dfr(read_csv, show_col_types = FALSE) |>
+  mutate(n_land       = n_total - n_water - n_snow,
+         n_habitat    = n_land - n_anthro,
+         frac_habitat = n_habitat / n_land,
+         thriving     = (n_anthro > 0) & (frac_habitat >= 0.2))
+```
+
+```{r join}
+#| include: false
+# ref carries:
+#   - seqnum12 / seqnum14 / seqnum16 (DGG keys at three resolutions)
+#   - lon/lat for each + Eckert IV (x_eck, y_eck) coords pre-projected
+#   - country, region, biome, anthrome, population, HYDE land use, etc.
+# Only seqnum14/lon14/lat14 are unused below — they're available for future
+# aggregations to the L14 (~10 km²) scale.
+ref_thriving <- ref |>
+  inner_join(
+    sample |> select(seqnum16, n_total, n_land, n_habitat, n_anthro,
+                     frac_habitat, thriving),
+    by = 'seqnum16'
+  )
+
+# Eckert IV PROJ string used by coord_sf() for the country choropleths.
+eck4_proj <- "+proj=eck4 +datum=WGS84 +units=m +no_defs"
+
+# Hex area constant (ISEA3H res-16) used for km² conversions throughout.
+HEX_AREA_KM2 <- 1.18491
+
+# Per-hex helper columns: land area and habitat area (km²) attributable to the hex.
+ref_thriving <- ref_thriving |>
+  mutate(land_km2    = n_land    / n_total * HEX_AREA_KM2,
+         habitat_km2 = n_habitat / n_total * HEX_AREA_KM2)
+
+# Country polygons for the choropleths below. ne_countries uses iso_a3='-99'
+# as placeholder for countries with overseas territories (France, Norway);
+# real ISO3 is in adm0_a3. Kosovo: ne uses 'KOS', GADM/countrycode uses 'XKX'.
+ne_world <- ne_countries(scale = 'medium', returnclass = 'sf') |>
+  mutate(iso3_join = if_else(iso_a3 == '-99', adm0_a3, iso_a3),
+         iso3_join = if_else(iso3_join == 'KOS', 'XKX', iso3_join))
+```
+
+## Maps
+
+The maps below show where each input layer sits across the globe. Every point is one DGG hexagon, roughly 1 km² in area; colors show the per-hex value.
+
+### Habitat fraction
+
+Share of each hex's land that is habitat — non-built, non-cropped surfaces (forests, grasslands, shrubs, wetlands, bare ground).
+
+```{r frac-habitat-map, fig.width=20, fig.height=10}
+ref_thriving |>
+  filter(is.finite(frac_habitat)) |>
+  ggplot(aes(x = x_eck, y = y_eck, color = frac_habitat)) +
+  geom_point(size = 0.04, shape = 16) +
+  scale_color_viridis_c(option = 'D', labels = scales::percent) +
+  coord_equal() +
+  theme_void() +
+  labs(title = 'Share of land that is habitat',
+       color = NULL)
+```
+
+### Anthropogenic fraction
+
+Share of each hex's land flagged as anthropogenic (built or cropped). Most hexes have very little, so the scale is log-transformed to spread out the low end.
+
+```{r frac-anthro-map, fig.width=20, fig.height=10}
+ref_thriving |>
+  filter(n_land > 0) |>
+  mutate(frac_anthro = n_anthro / n_land) |>
+  arrange(frac_anthro) |>
+  ggplot(aes(x = x_eck, y = y_eck, color = frac_anthro)) +
+  geom_point(size = 0.04, shape = 16) +
+  scale_color_viridis_c(
+    option = 'B',
+    trans  = scales::pseudo_log_trans(sigma = 0.001, base = 10),
+    breaks = c(0, 0.001, 0.01, 0.1, 1),
+    labels = scales::percent
+  ) +
+  coord_equal() +
+  theme_void() +
+  labs(title = 'Share of land that is anthropogenic',
+       color = NULL)
+```
+
+### Ambient population count
+
+Ambient population count from LandScan Global 2022 for the \~1 km raster cell
+containing each hex centroid.
+
+```{r population-map, fig.width=20, fig.height=10}
+ref_thriving |>
+  filter(!is.na(population)) |>
+  arrange(population) |>
+  ggplot(aes(x = x_eck, y = y_eck, color = population)) +
+  geom_point(size = 0.04, shape = 16) +
+  scale_color_viridis_c(
+    option = 'B',
+    trans  = scales::pseudo_log_trans(sigma = 1, base = 10),
+    breaks = c(0, 10, 100, 1000, 10000),
+    labels = scales::comma,
+    na.value = 'grey85'
+  ) +
+  coord_equal() +
+  theme_void() +
+  labs(title    = 'Population per ~1 km cell',
+       subtitle = 'LandScan 2022',
+       color    = NULL)
+```
+
+### Total land used (HYDE 2024)
+
+Share of land covered by built-up areas + croplands + grazing land, from the HYDE historical land-use reconstruction.
+
+```{r land-used-map, fig.width=20, fig.height=10}
+ref_thriving |>
+  filter(!is.na(hyde_frac_land_used)) |>
+  arrange(hyde_frac_land_used) |>
+  ggplot(aes(x = x_eck, y = y_eck, color = hyde_frac_land_used)) +
+  geom_point(size = 0.04, shape = 16) +
+  scale_color_viridis_c(
+    option   = 'B',
+    trans    = scales::pseudo_log_trans(sigma = 0.001, base = 10),
+    breaks   = c(0, 0.001, 0.01, 0.1, 1),
+    labels   = scales::percent,
+    na.value = 'grey85'
+  ) +
+  coord_equal() +
+  theme_void() +
+  labs(title    = 'Share of land used (built + cropland + grazing)',
+       subtitle = 'HYDE 2024',
+       color    = NULL)
+```
+
+## Global summary
+
+The headline numbers at a glance.
+
+Percentages are sample-based estimates using one level-16 observation for each
+retained, equal-area level-12 sampling unit. Absolute km² values describe only
+the physical area within the sampled level-16 cells; they are not expanded
+estimates of total global, regional, biome, or country area.
+
+```{r global-summary-table}
+g <- ref_thriving |>
+  summarize(
+    total_land         = sum(land_km2,                                na.rm = TRUE),
+    managed_land       = sum(land_km2[n_anthro > 0],                  na.rm = TRUE),
+    native_land        = sum(land_km2[n_anthro == 0],                 na.rm = TRUE),
+    total_habitat      = sum(habitat_km2,                             na.rm = TRUE),
+    habitat_in_managed = sum(habitat_km2[n_anthro > 0],               na.rm = TRUE),
+    habitat_in_native  = sum(habitat_km2[n_anthro == 0],              na.rm = TRUE),
+    thriving_land      = sum(land_km2[thriving],                      na.rm = TRUE)
+  )
+
+tibble::tibble(
+  Metric = c(
+    'Total land area in sample',
+    '— in managed landscapes (people live & work)',
+    '— in native landscapes (no detected human footprint)',
+    'Total habitat area in sample',
+    '— habitat in managed landscapes',
+    '— habitat in native landscapes',
+    'Thriving land (managed AND ≥20% habitat)'
+  ),
+  `Sampled area (km²)` = scales::comma(c(
+    g$total_land, g$managed_land, g$native_land,
+    g$total_habitat, g$habitat_in_managed, g$habitat_in_native,
+    g$thriving_land
+  ), accuracy = 1),
+  Share = c(
+    '100% of land',
+    scales::percent(g$managed_land / g$total_land),
+    scales::percent(g$native_land / g$total_land),
+    paste0(scales::percent(g$total_habitat / g$total_land), ' of land'),
+    paste0(scales::percent(g$habitat_in_managed / g$total_habitat), ' of habitat'),
+    paste0(scales::percent(g$habitat_in_native / g$total_habitat), ' of habitat'),
+    paste0(scales::percent(g$thriving_land / g$total_land), ' of land')
+  )
+) |>
+  knitr::kable(align = 'lrr')
+```
+
+## By region
+
+Eight world regions following the standard scheme used in the anthrome literature. Within each region, the km² bars show area in the sampled level-16 cells; the 100% fill bars show the proportional breakdown.
+
+### Land — managed vs native
+
+```{r region-extent-bar, fig.width=9, fig.height=3}
+ref_thriving |>
+  filter(!is.na(region)) |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(region, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(region) |>
+  mutate(sum_land = sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(region, sum_land), y = land, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 land (km²)', fill = NULL,
+       title = 'Sampled land area by region')
+```
+
+```{r region-extent-fill, fig.width=9, fig.height=3}
+ref_thriving |>
+  filter(!is.na(region)) |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(region, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(region) |>
+  mutate(pct_managed = sum(land[category == 'managed']) / sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(region, pct_managed), y = land, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Land by region — fraction managed vs native')
+```
+
+### Habitat share — in places people live & work vs elsewhere
+
+```{r region-habitat-in-inhabited-bar, fig.width=9, fig.height=3}
+ref_thriving |>
+  filter(!is.na(region)) |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(region, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(region) |>
+  mutate(sum_habitat = sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(region, sum_habitat), y = habitat, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 habitat (km²)', fill = NULL,
+       title = 'Sampled habitat area by region, split by inhabited vs not')
+```
+
+```{r region-habitat-in-inhabited-fill, fig.width=9, fig.height=3}
+ref_thriving |>
+  filter(!is.na(region)) |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(region, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(region) |>
+  mutate(pct_inhabited = sum(habitat[category == 'in places people live & work']) / sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(region, pct_inhabited), y = habitat, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Habitat by region — fraction inhabited vs not')
+```
+
+### Thriving land
+
+The share of each region's land that is thriving — managed AND with at least 20% habitat in the cell.
+
+```{r region-thriving-bar, fig.width=8, fig.height=3}
+ref_thriving |>
+  filter(!is.na(region)) |>
+  group_by(region) |>
+  summarize(pct_thriving = sum(land_km2[thriving], na.rm = TRUE) / sum(land_km2, na.rm = TRUE),
+            .groups = 'drop') |>
+  ggplot(aes(x = reorder(region, pct_thriving), y = pct_thriving)) +
+  geom_col(fill = 'steelblue') +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, title = 'Thriving land fraction by region')
+```
+
+## By biome
+
+Thirteen biomes from the Ramankutty & Foley (1999) potential vegetation classification — what each part of the world's land *would* support without human intervention.
+
+### Land — managed vs native
+
+```{r biome-extent-bar, fig.width=9, fig.height=4}
+ref_thriving |>
+  filter(!is.na(potveg)) |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(potveg, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(potveg) |>
+  mutate(sum_land = sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(potveg, sum_land), y = land, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 land (km²)', fill = NULL,
+       title = 'Sampled land area by biome')
+```
+
+```{r biome-extent-fill, fig.width=9, fig.height=4}
+ref_thriving |>
+  filter(!is.na(potveg)) |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(potveg, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(potveg) |>
+  mutate(pct_managed = sum(land[category == 'managed']) / sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(potveg, pct_managed), y = land, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Land by biome — fraction managed vs native')
+```
+
+### Habitat share — in places people live & work vs elsewhere
+
+```{r potveg-habitat-in-inhabited-bar, fig.width=9, fig.height=4}
+ref_thriving |>
+  filter(!is.na(potveg)) |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(potveg, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(potveg) |>
+  mutate(sum_habitat = sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(potveg, sum_habitat), y = habitat, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 habitat (km²)', fill = NULL,
+       title = 'Sampled habitat area by biome, split by inhabited vs not')
+```
+
+```{r potveg-habitat-in-inhabited-fill, fig.width=9, fig.height=4}
+ref_thriving |>
+  filter(!is.na(potveg)) |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(potveg, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(potveg) |>
+  mutate(pct_inhabited = sum(habitat[category == 'in places people live & work']) / sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(potveg, pct_inhabited), y = habitat, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Habitat by biome — fraction inhabited vs not')
+```
+
+### Thriving land
+
+```{r biome-thriving-bar, fig.width=8, fig.height=4}
+ref_thriving |>
+  filter(!is.na(potveg)) |>
+  group_by(potveg) |>
+  summarize(pct_thriving = sum(land_km2[thriving], na.rm = TRUE) / sum(land_km2, na.rm = TRUE),
+            .groups = 'drop') |>
+  ggplot(aes(x = reorder(potveg, pct_thriving), y = pct_thriving)) +
+  geom_col(fill = 'forestgreen') +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, title = 'Thriving land fraction by biome')
+```
+
+## By anthrome class
+
+Anthrome classes are a global typology of human-modified landscapes. The breakdown below is shown at the detailed class level — twenty distinct landscape types from Urban down through Croplands, Rangelands, Cultured woodlands, and Wildlands. Colors reflect anthrome *type*: intensively used (red), culturally modified (green), or wild (blue).
+
+### Land — managed vs native
+
+```{r anthrome-extent-bar, fig.width=10, fig.height=6}
+ref_thriving |>
+  filter(!is.na(anthrome), anthrome != 'NODATA') |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(anthrome_type, anthrome, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(anthrome) |>
+  mutate(sum_land = sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(anthrome, sum_land), y = land, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 land (km²)', fill = NULL,
+       title = 'Sampled land area by anthrome class')
+```
+
+```{r anthrome-extent-fill, fig.width=10, fig.height=6}
+ref_thriving |>
+  filter(!is.na(anthrome), anthrome != 'NODATA') |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(anthrome_type, anthrome, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(anthrome) |>
+  mutate(pct_managed = sum(land[category == 'managed']) / sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(anthrome, pct_managed), y = land, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Land by anthrome class — fraction managed vs native')
+```
+
+### Habitat share — in places people live & work vs elsewhere
+
+```{r anthrome-habitat-in-inhabited-bar, fig.width=10, fig.height=6}
+ref_thriving |>
+  filter(!is.na(anthrome), anthrome != 'NODATA') |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(anthrome_type, anthrome, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(anthrome) |>
+  mutate(sum_habitat = sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(anthrome, sum_habitat), y = habitat, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 habitat (km²)', fill = NULL,
+       title = 'Sampled habitat area by anthrome class, split by inhabited vs not')
+```
+
+```{r anthrome-habitat-in-inhabited-fill, fig.width=10, fig.height=6}
+ref_thriving |>
+  filter(!is.na(anthrome), anthrome != 'NODATA') |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(anthrome_type, anthrome, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(anthrome) |>
+  mutate(pct_inhabited = sum(habitat[category == 'in places people live & work']) / sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(anthrome, pct_inhabited), y = habitat, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Habitat by anthrome class — fraction inhabited vs not')
+```
+
+### Thriving land
+
+```{r anthrome-class-thriving-bar, fig.width=9, fig.height=6}
+ref_thriving |>
+  filter(!is.na(anthrome), anthrome != 'NODATA') |>
+  group_by(anthrome_type, anthrome_level, anthrome) |>
+  summarize(pct_thriving = sum(land_km2[thriving], na.rm = TRUE) / sum(land_km2, na.rm = TRUE),
+            .groups = 'drop') |>
+  ggplot(aes(x = reorder(anthrome, pct_thriving),
+             y = pct_thriving, fill = anthrome_type)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Thriving land fraction by anthrome class')
+```
+
+### Aggregated to anthrome level (6 categories)
+
+Same metric, but rolled up to the six high-level anthrome categories.
+
+```{r anthrome-level-thriving-bar, fig.width=8, fig.height=4}
+ref_thriving |>
+  filter(!is.na(anthrome_level), anthrome_level != 'NODATA') |>
+  group_by(anthrome_type, anthrome_level) |>
+  summarize(pct_thriving = sum(land_km2[thriving], na.rm = TRUE) / sum(land_km2, na.rm = TRUE),
+            .groups = 'drop') |>
+  ggplot(aes(x = reorder(anthrome_level, pct_thriving),
+             y = pct_thriving, fill = anthrome_type)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Thriving land fraction by anthrome level')
+```
+
+## By country (top 20)
+
+The twenty countries with the most sampled land area, in order. Smaller
+countries are not shown individually here, but they remain part of the regional
+and global summaries.
+
+```{r top20-land}
+#| include: false
+top20_land <- ref_thriving |>
+  filter(!is.na(country)) |>
+  group_by(country) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  arrange(-land) |>
+  head(20) |>
+  pull(country)
+```
+
+### Land — managed vs native
+
+```{r country-extent-bar, fig.width=9, fig.height=6}
+ref_thriving |>
+  filter(country %in% top20_land) |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(country, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(country) |>
+  mutate(sum_land = sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(country, sum_land), y = land, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 land (km²)', fill = NULL,
+       title = 'Sampled land area by country (top 20)')
+```
+
+```{r country-extent-fill, fig.width=9, fig.height=6}
+ref_thriving |>
+  filter(country %in% top20_land) |>
+  mutate(category = factor(if_else(n_anthro > 0, 'managed', 'native'),
+                            levels = c('managed', 'native'))) |>
+  group_by(country, category) |>
+  summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(country) |>
+  mutate(pct_managed = sum(land[category == 'managed']) / sum(land)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(country, pct_managed), y = land, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(managed = '#d97706', native = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Land by country — fraction managed vs native')
+```
+
+#### Choropleth — share of country land in managed landscapes
+
+```{r country-managed-map, fig.width=20, fig.height=10}
+country_managed <- ref_thriving |>
+  group_by(country, iso3) |>
+  summarize(
+    n_hexes      = n(),
+    managed_land = sum(land_km2[n_anthro > 0], na.rm = TRUE),
+    total_land   = sum(land_km2,               na.rm = TRUE),
+    pct_managed  = managed_land / total_land,
+    .groups = 'drop'
+  ) |>
+  filter(n_hexes >= 100)
+
+ne_world |>
+  left_join(country_managed, by = c('iso3_join' = 'iso3')) |>
+  ggplot() +
+  geom_sf(aes(fill = pct_managed), linewidth = 0.1, colour = 'white') +
+  scale_fill_viridis_c(option = 'B', na.value = 'grey90', labels = scales::percent) +
+  coord_sf(crs = eck4_proj) +
+  theme_minimal() +
+  labs(title = 'Share of country land in managed landscapes', fill = NULL)
+```
+
+### Habitat share — in places people live & work vs elsewhere
+
+```{r top20-habitat}
+#| include: false
+top20_habitat <- ref_thriving |>
+  filter(!is.na(country)) |>
+  group_by(country) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  arrange(-habitat) |>
+  head(20) |>
+  pull(country)
+```
+
+```{r country-habitat-in-inhabited-bar, fig.width=9, fig.height=6}
+ref_thriving |>
+  filter(country %in% top20_habitat) |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(country, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(country) |>
+  mutate(sum_habitat = sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(country, sum_habitat), y = habitat, fill = category)) +
+  geom_col(position = position_stack(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = 'sampled level-16 habitat (km²)', fill = NULL,
+       title = 'Sampled habitat area by country (top 20), split by inhabited vs not')
+```
+
+```{r country-habitat-in-inhabited-fill, fig.width=9, fig.height=6}
+ref_thriving |>
+  filter(country %in% top20_habitat) |>
+  mutate(category = factor(
+    if_else(n_anthro > 0, 'in places people live & work', 'elsewhere'),
+    levels = c('in places people live & work', 'elsewhere'))) |>
+  group_by(country, category) |>
+  summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+  group_by(country) |>
+  mutate(pct_inhabited = sum(habitat[category == 'in places people live & work']) / sum(habitat)) |>
+  ungroup() |>
+  ggplot(aes(x = reorder(country, pct_inhabited), y = habitat, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = 'Habitat by country (top 20) — fraction inhabited vs not')
+```
+
+#### Choropleth — share of country habitat in managed landscapes
+
+```{r country-habitat-in-managed-map, fig.width=20, fig.height=10}
+country_habitat_managed <- ref_thriving |>
+  group_by(country, iso3) |>
+  summarize(
+    n_hexes              = n(),
+    habitat_in_managed   = sum(habitat_km2[n_anthro > 0], na.rm = TRUE),
+    total_habitat        = sum(habitat_km2,               na.rm = TRUE),
+    pct                  = habitat_in_managed / total_habitat,
+    .groups = 'drop'
+  ) |>
+  filter(n_hexes >= 100)
+
+ne_world |>
+  left_join(country_habitat_managed, by = c('iso3_join' = 'iso3')) |>
+  ggplot() +
+  geom_sf(aes(fill = pct), linewidth = 0.1, colour = 'white') +
+  scale_fill_viridis_c(option = 'B', na.value = 'grey90', labels = scales::percent) +
+  coord_sf(crs = eck4_proj) +
+  theme_minimal() +
+  labs(title = "Share of country's habitat in managed landscapes", fill = NULL)
+```
+
+### Thriving land — choropleth
+
+The share of each country's land that is thriving (managed AND with at least 20% habitat).
+
+```{r country-thriving-map, fig.width=20, fig.height=10}
+country_thriving <- ref_thriving |>
+  group_by(country, iso3) |>
+  summarize(
+    n_hexes       = n(),
+    thriving_land = sum(land_km2[thriving], na.rm = TRUE),
+    total_land    = sum(land_km2,            na.rm = TRUE),
+    pct_thriving  = thriving_land / total_land,
+    .groups = 'drop'
+  ) |>
+  filter(n_hexes >= 100)
+
+ne_world |>
+  left_join(country_thriving, by = c('iso3_join' = 'iso3')) |>
+  ggplot() +
+  geom_sf(aes(fill = pct_thriving), linewidth = 0.1, colour = 'white') +
+  scale_fill_viridis_c(option = 'D', na.value = 'grey90', labels = scales::percent) +
+  coord_sf(crs = eck4_proj) +
+  theme_minimal() +
+  labs(title = 'Thriving land as fraction of country land area', fill = NULL)
+```
+
+## Sensitivity to "inhabited" definition
+
+How much does the answer move when we change what counts as "inhabited"? The panels below re-compute the global headline and the regional breakdown under a range of definitions drawn from three independent data sources (satellite-detected anthropogenic pixels, population, and historical land use), plus a categorical rule based on anthrome classes. The data sources operate at different spatial resolutions, so the definitions aren't strictly comparable — but the panels together give a sense of how robust the headline number is.
+
+```{r definitions}
+#| include: false
+definitions <- list(
+  'DW > 0%'           = \(d) coalesce(d$n_anthro > 0, FALSE),
+  'DW > 0.5%'         = \(d) coalesce(d$n_anthro / d$n_land > 0.005, FALSE),
+  'DW > 1%'           = \(d) coalesce(d$n_anthro / d$n_land > 0.01, FALSE),
+  'LandScan > 0'      = \(d) coalesce(d$population > 0, FALSE),
+  'LandScan ≥ 10'     = \(d) coalesce(d$population >= 10, FALSE),
+  'LandScan ≥ 100'    = \(d) coalesce(d$population >= 100, FALSE),
+  'HYDE > 0%'         = \(d) coalesce(d$hyde_frac_land_used > 0, FALSE),
+  'Anthrome non-Wild' = \(d) coalesce(!(d$anthrome_type %in% c('Wild', 'NODATA')), FALSE)
+)
+```
+
+### Global habitat share, under each definition
+
+```{r global-sensitivity-dot, fig.width=9, fig.height=4}
+global_pct <- imap_dfr(definitions, function(rule, name) {
+  d <- ref_thriving |>
+    mutate(inhabited = rule(pick(everything())))
+  tibble(
+    definition            = name,
+    total_habitat_km2     = sum(d$habitat_km2, na.rm = TRUE),
+    inhabited_habitat_km2 = sum(d$habitat_km2[d$inhabited], na.rm = TRUE)
+  )
+}) |>
+  mutate(pct        = inhabited_habitat_km2 / total_habitat_km2,
+         definition = factor(definition, levels = names(definitions)))
+
+ggplot(global_pct, aes(x = pct, y = forcats::fct_rev(definition))) +
+  geom_segment(aes(x = 0, xend = pct, yend = forcats::fct_rev(definition)),
+               color = 'grey85', linewidth = 1) +
+  geom_point(size = 4, color = '#d97706') +
+  geom_text(aes(label = scales::percent(pct, accuracy = 1)),
+            hjust = -0.3, size = 3.5) +
+  scale_x_continuous(labels = scales::percent,
+                     limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.08))) +
+  theme_minimal() +
+  labs(x = 'global habitat in inhabited landscapes', y = NULL,
+       title = 'Global habitat share in inhabited landscapes — by definition')
+```
+
+### By region, faceted by definition
+
+The same regional breakdown shown under each definition. Regions are kept in the same order in every panel (anchored to the `DW > 0%` ordering), so ranking shifts are easy to spot.
+
+```{r region-sensitivity-fill, fig.width=14, fig.height=8}
+region_data <- imap_dfr(definitions, function(rule, name) {
+  ref_thriving |>
+    filter(!is.na(region)) |>
+    mutate(inhabited = rule(pick(everything())),
+           category  = factor(
+             if_else(inhabited, 'in places people live & work', 'elsewhere'),
+             levels = c('in places people live & work', 'elsewhere'))) |>
+    group_by(region, category) |>
+    summarize(habitat = sum(habitat_km2, na.rm = TRUE), .groups = 'drop') |>
+    mutate(definition = name)
+}) |>
+  mutate(definition = factor(definition, levels = names(definitions)))
+
+ref_order <- region_data |>
+  filter(definition == names(definitions)[1]) |>
+  group_by(region) |>
+  summarize(pct = sum(habitat[category == 'in places people live & work']) / sum(habitat),
+            .groups = 'drop') |>
+  arrange(pct) |>
+  pull(region)
+
+region_data |>
+  mutate(region = factor(region, levels = ref_order)) |>
+  ggplot(aes(x = region, y = habitat, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  facet_wrap(~ definition, ncol = 4) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(`in places people live & work` = '#d97706',
+                               `elsewhere`                    = '#15803d')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title    = 'Habitat fraction by region across "inhabited" definitions',
+       subtitle = 'regions in same order in every panel')
+```
+
+## Sensitivity to "adequate habitat" threshold
+
+The thriving classification requires at least 20% habitat in a cell. How much does that threshold matter? Below, the same global headline and regional breakdown re-computed with thresholds from 10% up to 40%.
+
+```{r adequate-thresholds}
+#| include: false
+adequate_thresholds <- c(0.10, 0.15, 0.20, 0.25, 0.30, 0.40)
+```
+
+### Global thriving land share, at each threshold
+
+```{r global-threshold-dot, fig.width=9, fig.height=4}
+global_thriving_by_threshold <- map_dfr(adequate_thresholds, function(thr) {
+  d <- ref_thriving |>
+    mutate(is_thriving = n_anthro > 0 & frac_habitat >= thr)
+  tibble(
+    threshold         = thr,
+    total_land_km2    = sum(d$land_km2, na.rm = TRUE),
+    thriving_land_km2 = sum(d$land_km2[d$is_thriving], na.rm = TRUE)
+  )
+}) |>
+  mutate(pct = thriving_land_km2 / total_land_km2,
+         label = scales::percent(threshold, accuracy = 1),
+         label = factor(label, levels = scales::percent(adequate_thresholds, accuracy = 1)))
+
+ggplot(global_thriving_by_threshold, aes(x = pct, y = forcats::fct_rev(label))) +
+  geom_segment(aes(x = 0, xend = pct, yend = forcats::fct_rev(label)),
+               color = 'grey85', linewidth = 1) +
+  geom_point(size = 4, color = '#2ca02c') +
+  geom_text(aes(label = scales::percent(pct, accuracy = 0.1)),
+            hjust = -0.3, size = 3.5) +
+  scale_x_continuous(labels = scales::percent,
+                     expand = expansion(mult = c(0, 0.12))) +
+  theme_minimal() +
+  labs(x = 'global land in thriving landscapes',
+       y = 'adequate-habitat threshold',
+       title = 'Global thriving land share by habitat threshold')
+```
+
+### By region, faceted by threshold
+
+```{r region-threshold-fill, fig.width=14, fig.height=8}
+region_threshold_data <- map_dfr(adequate_thresholds, function(thr) {
+  ref_thriving |>
+    filter(!is.na(region)) |>
+    mutate(is_thriving = n_anthro > 0 & frac_habitat >= thr,
+           category    = factor(
+             if_else(is_thriving, 'thriving', 'not thriving'),
+             levels = c('thriving', 'not thriving'))) |>
+    group_by(region, category) |>
+    summarize(land = sum(land_km2, na.rm = TRUE), .groups = 'drop') |>
+    mutate(threshold = scales::percent(thr, accuracy = 1))
+}) |>
+  mutate(threshold = factor(threshold,
+                             levels = scales::percent(adequate_thresholds, accuracy = 1)))
+
+ref_order_thr <- region_threshold_data |>
+  filter(threshold == '20%') |>
+  group_by(region) |>
+  summarize(pct = sum(land[category == 'thriving']) / sum(land), .groups = 'drop') |>
+  arrange(pct) |>
+  pull(region)
+
+region_threshold_data |>
+  mutate(region = factor(region, levels = ref_order_thr)) |>
+  ggplot(aes(x = region, y = land, fill = category)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  facet_wrap(~ threshold, ncol = 3) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(thriving = '#2ca02c', `not thriving` = 'grey75')) +
+  theme_minimal() +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title    = 'Thriving land fraction by region across habitat thresholds',
+       subtitle = 'regions in same order in every panel (anchored to 20%)')
+```
