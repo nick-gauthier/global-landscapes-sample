@@ -241,30 +241,4 @@ for (chunk_path in chunk_paths[-1]) {
   )
 }
 
-release_files <- c(
-  crosswalk_path,
-  auxiliary_path,
-  file.path(output_dir, "global_landscapes_sample_l12.parquet"),
-  file.path(output_dir, "global_landscapes_sample_l14.parquet"),
-  file.path(output_dir, "global_landscapes_sample_l16.parquet")
-)
-
-checksum_path <- file.path(output_dir, "checksums.sha256")
-sha256sum <- Sys.which("sha256sum")
-shasum <- Sys.which("shasum")
-
-if (sha256sum == "" && shasum == "") {
-  stop("A SHA-256 utility (sha256sum or shasum) must be available on PATH")
-}
-
-checksum_lines <- vapply(release_files, function(path) {
-  hash <- if (sha256sum != "") {
-    system2(sha256sum, shQuote(path), stdout = TRUE)
-  } else {
-    system2(shasum, c("-a", "256", shQuote(path)), stdout = TRUE)
-  }
-  sub(path, basename(path), hash, fixed = TRUE)
-}, character(1))
-writeLines(checksum_lines, checksum_path)
-
 message("Release artifacts written to: ", normalizePath(output_dir))

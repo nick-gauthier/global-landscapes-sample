@@ -23,7 +23,6 @@ The release contains:
 | `global_landscapes_sample_l12.parquet` | Selected level-12 polygons |
 | `global_landscapes_sample_auxiliary.parquet` | Supplementary geographic, ecological, and human-use attributes keyed by `seqnum16` |
 | `global-landscapes-sample-v1.0-source.zip` | Snapshot of the version 1.0 repository source |
-| `checksums.sha256` | SHA-256 checksums for the five data files and source archive |
 
 All polygon files are GeoParquet in WGS 84 (`EPSG:4326`). Version 1.0 contains
 1,402,265 rows at each level.
