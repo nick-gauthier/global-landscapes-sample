@@ -1,8 +1,11 @@
 cff-version: 1.2.0
-message: "If you use this dataset, please cite it using these metadata."
+message: "If you use this dataset or its accompanying code, please cite it using these metadata."
 title: "Global Landscapes Sample"
 type: dataset
 version: "1.0"
+doi: "10.5281/zenodo.21877721"
+url: "https://doi.org/10.5281/zenodo.21877721"
+repository-code: "https://github.com/nick-gauthier/global-landscapes-sample"
 authors:
   - family-names: "Gauthier"
     given-names: "Nicolas"

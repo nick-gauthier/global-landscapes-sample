@@ -6,8 +6,9 @@ the sample identifies the level-14 and level-16 cells containing its centroid.
 The selected level-16 cells are the primary analytical product; levels 12 and
 14 provide the sampling locations and multiresolution context.
 
-The dataset itself is distributed separately through a research data archive.
-This repository contains the generation code, a data dictionary, and an example
+Versioned data and source code are archived together on
+[Zenodo](https://doi.org/10.5281/zenodo.21877721). This GitHub repository is the
+browsable source home for the generation code, data dictionary, and example
 analysis.
 
 ## Data products
@@ -21,7 +22,8 @@ The release contains:
 | `global_landscapes_sample_l14.parquet` | Level-14 polygons containing the selected level-12 centroids |
 | `global_landscapes_sample_l12.parquet` | Selected level-12 polygons |
 | `global_landscapes_sample_auxiliary.parquet` | Supplementary geographic, ecological, and human-use attributes keyed by `seqnum16` |
-| `checksums.sha256` | SHA-256 checksums for the five release data files |
+| `global-landscapes-sample-v1.0-source.zip` | Snapshot of the version 1.0 repository source |
+| `checksums.sha256` | SHA-256 checksums for the five data files and source archive |
 
 All polygon files are GeoParquet in WGS 84 (`EPSG:4326`). Version 1.0 contains
 1,402,265 rows at each level.
@@ -78,12 +80,13 @@ Packaging GeoParquet files requires GDAL with the Parquet and FlatGeobuf drivers
 ## License
 
 The repository code is released under the MIT License. Third-party input data
-remain subject to their source terms. Dataset licensing and citation information
-will be recorded with the archived release.
+remain subject to their source terms. Dataset licensing information is recorded
+with the archived release.
 
 ## Citation
 
 Version 1.0 is authored by Nicolas Gauthier, Florida Museum of Natural History,
 University of Florida ([ORCID](https://orcid.org/0000-0002-2225-5827)).
-Machine-readable citation metadata are provided in `CITATION.cff`; the archive
-DOI will be added after deposit.
+The versioned code and data can be cited together using
+[https://doi.org/10.5281/zenodo.21877721](https://doi.org/10.5281/zenodo.21877721).
+Machine-readable citation metadata are provided in `CITATION.cff`.
